@@ -1,6 +1,6 @@
 # Revealing
 
-A BepInEx addon for Silverpine 1.7.3 and Custom Item Loader 3.0.7. It lets a
+A BepInEx addon for Silverpine 1.7.3 and Custom Item Loader 3.0.7 or later. It lets a
 custom clothing or accessory item define its actual chest/waist coverage and
 give the LLM a precise author-written description instead of Silverpine's
 generic topless, pantless, or naked text.
@@ -39,8 +39,8 @@ neither coverage box is checked, it also displays `Revealing Description`.
 Unchecking `Revealing` removes the override. Save the pack and restart
 Silverpine, as with other Custom Item Loader changes.
 
-Version 1.1.0 integrates with the loader's new tabbed form and wrapped text
-fields. Existing `revealing` blocks are loaded without migration. Changes use
+Version 1.1.1 reuses the loader's editor controls and updates just the changed
+settings. Existing `revealing` blocks are loaded without migration. Changes use
 the loader's own addon-data storage, so Save Pack, Duplicate, switching items
 or packs, and the unsaved-changes warning all include Revealing settings.
 Unchecking Revealing removes its JSON block when the pack is saved. Other
@@ -63,10 +63,16 @@ The settings are stored directly on the item in its pack JSON:
 ```
 
 Both booleans default to `false` when a hand-authored `revealing` object omits
-them. The editor always writes both values.
+them. The editor writes both values. Use JSON booleans, not quoted strings.
+An absent, null, empty, or whitespace-only description leaves the game's generic
+wording in place for uncovered areas. A malformed block is ignored at runtime
+and can be explicitly cleared in the editor, without losing other addon data.
 
 ## Runtime behavior
 
+- Only items registered by Custom Item Loader receive settings. Disabled packs
+  and losing duplicate files cannot override active items. Items waiting on a
+  custom equipment slot are picked up when the loader registers them.
 - Configured custom items replace their cloned Chest, Legs, accessory,
   Under-top, and Under-waist coverage rules.
 - Under-top and Under-waist can always appear by name in Silverpine's basic
@@ -94,7 +100,9 @@ them. The editor always writes both values.
   replaces the generic exposure sentence for that area. Unrelated native
   exposure text is retained.
 - The same coverage result drives `Player.IsNude()`, so the nude sprite follows
-  the configured chest and waist toggles.
+  the configured chest and waist toggles. Suppressing generic text only affects
+  the current wearer's prompt, not the sprite or another character's prompt.
+  Additional Equipment Slots keeps its own patch when installed.
 
 ### Player variables in Revealing Description
 
@@ -143,10 +151,26 @@ dotnet run --project 'Plugin Development/Revealing/Tests/RegressionChecks.csproj
 ```
 
 The regression checks use the installed loader's real item/document types
-and inspect its UI bindings. They cover existing JSON, save/reload,
-duplication, removal, unknown addon data, malformed settings, and dirty-state
-tracking without modifying any packs. Check the Appearance tab in-game after
-installing a build to verify rendering and checkbox/text-field interaction.
+and inspect its UI bindings. They cover editing, dirty-state tracking, pack
+selection, malformed settings, and prompt formatting without changing live packs.
+
+To exercise the built DLL under Unity on Windows, use PowerShell 7:
+
+```powershell
+dotnet build 'Plugin Development/Revealing/Tests/Unity/Checks.csproj' -c Release
+& 'Plugin Development/Revealing/Tests/RunUnityChecks.ps1' -WithoutSlots
+# Also run this if Additional Equipment Slots is installed:
+& 'Plugin Development/Revealing/Tests/RunUnityChecks.ps1'
+```
+
+The runner uses a temporary headless player under `artifacts`, hard links to
+game assets, isolated plugin/config files, and synthetic items. It stops before
+loading a save, removes successful runs, and keeps failed runs for diagnosis.
+It checks the real Harmony hooks, coverage, layer visibility, delayed registration,
+error recovery, and editor bindings. Pass `-BenchmarkDll <path>` to measure
+an older DLL on the same fixtures without running the new behavior assertions.
+These timings cover local game code, not model generation or network requests.
+Check the Appearance tab in-game to verify rendering and mouse/keyboard input.
 
 ## Credits
 

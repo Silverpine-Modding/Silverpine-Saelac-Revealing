@@ -3,497 +3,241 @@
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
-using Newtonsoft.Json.Linq;
 using SilverpineMods.CustomItemLoader;
 using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Reflection;
 using System.Text;
-using System.Text.RegularExpressions;
-using UnityEngine;
 
 namespace SilverpineMods.Revealing;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
-[BepInDependency(
-    CustomItemLoaderGuid,
-    "3.0.7")]
-[BepInDependency(
-    AdditionalEquipmentSlotsGuid,
-    BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(CustomItemLoaderGuid, "3.0.7")]
+[BepInDependency(AdditionalEquipmentSlotsGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "renegadex.silverpine.revealing";
     public const string PluginName = "Revealing";
-    public const string PluginVersion = "1.1.0";
-    public const string CustomItemLoaderGuid =
-        "renegadex.silverpine.customitemloader";
-    public const string AdditionalEquipmentSlotsGuid =
-        "renegadex.silverpine.additionalequipmentslots";
+    public const string PluginVersion = "1.1.1";
+    public const string CustomItemLoaderGuid = "renegadex.silverpine.customitemloader";
+    public const string AdditionalEquipmentSlotsGuid = "renegadex.silverpine.additionalequipmentslots";
 
     internal static ManualLogSource Log { get; private set; } = null!;
+    private static bool initialized;
 
     private void Awake()
     {
+        // Silverpine destroys the bootstrap host on entering gameplay. These
+        // subscriptions and patches must survive it and must not be doubled.
+        if (initialized) return;
+        initialized = true;
         Log = Logger;
-        RevealingRuntime.ReloadDefinitions();
+        RevealingRuntime.Initialize();
         Harmony.CreateAndPatchAll(typeof(PlayerExposurePatch), PluginGuid);
-        Harmony.CreateAndPatchAll(
-            typeof(PlayerVisibleDescriptionPatch),
-            PluginGuid);
-        Harmony.CreateAndPatchAll(
-            typeof(CustomItemEditorAppearancePatch),
-            PluginGuid);
-        ReplaceAdditionalEquipmentSlotsExposurePatch();
+        Harmony.CreateAndPatchAll(typeof(PlayerVisibleDescriptionPatch), PluginGuid);
+        try
+        {
+            Harmony.CreateAndPatchAll(typeof(CustomItemEditorAppearancePatch), PluginGuid);
+        }
+        catch (Exception error)
+        {
+            Logger.LogError("Revealing editor integration unavailable; existing pack settings " +
+                "remain active. Check the Custom Item Loader version. " + error);
+        }
 
-        Logger.LogInfo(
-            $"Loaded {PluginName} {PluginVersion}. Found " +
+        Logger.LogInfo($"Loaded {PluginName} {PluginVersion}. Found " +
             $"{RevealingRuntime.DefinitionCount} configured custom item(s).");
     }
-
-    private void ReplaceAdditionalEquipmentSlotsExposurePatch()
-    {
-        MethodInfo? isExposed = AccessTools.Method(typeof(Player), "IsExposed");
-        if (isExposed == null)
-            return;
-
-        Patches? patches = Harmony.GetPatchInfo(isExposed);
-        if (patches?.Postfixes.Any(patch =>
-                patch.owner.Equals(
-                    AdditionalEquipmentSlotsGuid,
-                    StringComparison.Ordinal)) != true)
-            return;
-
-        new Harmony(PluginGuid).Unpatch(
-            isExposed,
-            HarmonyPatchType.Postfix,
-            AdditionalEquipmentSlotsGuid);
-        Logger.LogInfo(
-            "Replaced Additional Equipment Slots' under-layer exposure " +
-            "postfix with Revealing's unified coverage calculation.");
-    }
 }
+
+[Flags]
+internal enum Coverage { None = 0, Chest = 1, Waist = 2, Both = Chest | Waist }
 
 internal static class RevealingRuntime
 {
     private const string UnderTopId = "silverpine.equipslots.under-top";
     private const string UnderWaistId = "silverpine.equipslots.under-waist";
+    private static CustomEquipmentSlotInfo? underTop, underWaist;
+    private static readonly DefinitionCatalog Definitions = new(message => Plugin.Log.LogWarning(message));
+    internal static int DefinitionCount => Definitions.Count;
 
-    private static readonly Dictionary<string, RevealingSettings> BySpriteKey =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    internal static int DefinitionCount => BySpriteKey.Count;
-
-    internal static void ReloadDefinitions()
+    internal static void Initialize()
     {
-        BySpriteKey.Clear();
-        string root = Path.Combine(Paths.ConfigPath, "CustomItemLoader");
-        if (!Directory.Exists(root))
-            return;
-
-        foreach (string path in Directory.GetFiles(
-                     root,
-                     "*.json",
-                     SearchOption.AllDirectories)
-                 .OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                LoadPack(path);
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log.LogWarning(
-                    $"Could not read Revealing settings from '{path}': " +
-                    exception.Message);
-            }
-        }
+        CustomEquipmentSlotRegistry.SlotRegistered += (_, args) => RememberSlot(args.Slot);
+        foreach (var slot in CustomEquipmentSlotRegistry.GetSlots()) RememberSlot(slot);
+        CustomItemApi.ItemRegistered += (_, args) => Register(args.Item);
+        foreach (var info in CustomItemApi.GetRegisteredItems()) Register(info);
     }
 
-    internal static bool TryGet(
-        Item? item,
-        out RevealingSettings settings)
-    {
-        if (item != null &&
-            !string.IsNullOrWhiteSpace(item.spriteName) &&
-            BySpriteKey.TryGetValue(item.spriteName, out settings!))
-            return true;
+    private static void Register(CustomItemInfo info) =>
+        Definitions.Register(info.SourceJsonPath, info.PackId, info.ItemId, info.DisplayName, info.SpriteKey);
 
+    private static void RememberSlot(CustomEquipmentSlotInfo slot)
+    {
+        if (slot.Id.Equals(UnderTopId, StringComparison.OrdinalIgnoreCase)) underTop = slot;
+        if (slot.Id.Equals(UnderWaistId, StringComparison.OrdinalIgnoreCase)) underWaist = slot;
+    }
+
+    // Companion Party also resolves these three methods by name.
+    internal static bool IsUnderTop(EquipmentSlotType slotType) => underTop?.SlotType == slotType;
+    internal static bool IsUnderWaist(EquipmentSlotType slotType) => underWaist?.SlotType == slotType;
+
+    internal static bool TryGet(Item? item, out RevealingSettings settings)
+    {
+        if (Definitions.Count != 0 && item?.spriteName is string key &&
+            key.StartsWith("custom:", StringComparison.OrdinalIgnoreCase))
+            return Definitions.TryGet(key, out settings);
         settings = null!;
         return false;
     }
 
-    internal static bool IsExposed(
-        Player player,
-        EquipmentSlotType target)
+    internal static bool HasUnderLayer(Player player, Coverage area)
     {
-        foreach (KeyValuePair<EquipmentSlotType, Item> equipped in
-                 player.equippedItems)
+        var slot = area == Coverage.Chest ? underTop : underWaist;
+        return slot != null && player.equippedItems.TryGetValue(slot.SlotType, out var item) && item != null;
+    }
+
+    private static Coverage NativeCoverage(EquipmentSlotType slot, Item item)
+    {
+        Coverage result = Coverage.None;
+        if (slot == EquipmentSlotType.Chest || IsUnderTop(slot)) result |= Coverage.Chest;
+        if (slot == EquipmentSlotType.Legs || IsUnderWaist(slot)) result |= Coverage.Waist;
+        if (item.TryGetItemComponent<ItemComponent_Accessory>(out var accessory) &&
+            accessory.coveredSlots != null)
         {
-            if (TryGet(equipped.Value, out RevealingSettings settings))
-            {
-                bool covered = target switch
-                {
-                    EquipmentSlotType.Chest =>
-                        settings.FullyCoversChest,
-                    EquipmentSlotType.Legs =>
-                        settings.FullyCoversWaist,
-                    _ => false
-                };
-                if (covered)
-                    return false;
-
-                // A configured item replaces its cloned slot/accessory
-                // coverage. Other equipped items can still cover the area.
-                continue;
-            }
-
-            if (NativeItemCovers(equipped.Key, equipped.Value, target))
-                return false;
+            if (accessory.coveredSlots.Contains(EquipmentSlotType.Chest)) result |= Coverage.Chest;
+            if (accessory.coveredSlots.Contains(EquipmentSlotType.Legs)) result |= Coverage.Waist;
         }
+        return result;
+    }
 
+    private static Coverage OverrideCoverage(RevealingSettings settings) =>
+        (settings.FullyCoversChest ? Coverage.Chest : Coverage.None) |
+        (settings.FullyCoversWaist ? Coverage.Waist : Coverage.None);
+
+    internal static bool IsExposed(Player player, Coverage area)
+    {
+        var primary = area == Coverage.Chest ? EquipmentSlotType.Chest : EquipmentSlotType.Legs;
+        var equipment = player.equippedItems;
+        if (equipment == null) return true;
+        // The common case: native clothing directly occupies the requested slot.
+        if (equipment.TryGetValue(primary, out var outer) && outer != null &&
+            (!TryGet(outer, out var own) || (OverrideCoverage(own) & area) != 0))
+            return false;
+
+        foreach (var pair in equipment)
+        {
+            if (pair.Key == primary || pair.Value == null) continue;
+            var covered = TryGet(pair.Value, out var settings)
+                ? OverrideCoverage(settings) : NativeCoverage(pair.Key, pair.Value);
+            if ((covered & area) != 0) return false;
+        }
         return true;
     }
 
-    internal static DescriptionBuildContext CreateDescriptionContext(
-        Player player)
+    private static bool ShowsLayer(Player player, EquipmentSlotType outer, Coverage area) =>
+        player.equippedItems.TryGetValue(outer, out var item) && TryGet(item, out var settings) &&
+        (OverrideCoverage(settings) & area) == 0;
+
+    internal static DescriptionContext Describe(Player player)
     {
-        bool showUnderTop = ShouldShowUnderLayer(
-            player,
-            EquipmentSlotType.Chest);
-        bool showUnderWaist = ShouldShowUnderLayer(
-            player,
-            EquipmentSlotType.Legs);
-        DescriptionBuildContext context = new(player.playerName);
-        foreach (KeyValuePair<EquipmentSlotType, Item> equipped in
-                 player.equippedItems)
+        // Native prompt building calls IsNude and IsExposed up to four times.
+        // Compute both areas and any authored replacements in a single pass.
+        Coverage covered = Coverage.None;
+        StringBuilder? details = null;
+        string? wearer = null;
+        if (player.equippedItems == null) return new DescriptionContext(player, covered, null);
+        foreach (var pair in player.equippedItems)
         {
-            if ((IsUnderTop(equipped.Key) && !showUnderTop) ||
-                (IsUnderWaist(equipped.Key) && !showUnderWaist))
-                continue;
-
-            if (!TryGet(equipped.Value, out RevealingSettings settings))
-                continue;
-
-            // The authored description represents an item which fully covers
-            // neither area. Coverage-only overrides do not need extra prompt
-            // text.
-            if (settings.FullyCoversChest || settings.FullyCoversWaist)
-                continue;
-
-            string description = NormalizeDescription(
-                ExpandPlayerVariables(player, settings.Description));
-            if (description.Length == 0)
-                continue;
-
-            context.Descriptions.Add(new RevealingDescription(
-                GetSlotDisplayName(equipped.Key),
-                equipped.Value.name,
-                description));
-
-            if (settings.FullyCoversChest ||
-                NativeItemCovers(
-                    equipped.Key,
-                    equipped.Value,
-                    EquipmentSlotType.Chest))
-                context.SuppressedGenericAreas.Add(
-                    EquipmentSlotType.Chest);
-
-            if (settings.FullyCoversWaist ||
-                NativeItemCovers(
-                    equipped.Key,
-                    equipped.Value,
-                    EquipmentSlotType.Legs))
-                context.SuppressedGenericAreas.Add(
-                    EquipmentSlotType.Legs);
-        }
-        return context;
-    }
-
-    private static string ExpandPlayerVariables(
-        Player player,
-        string? value)
-    {
-        string result = value ?? "";
-        result = result.Replace("%NAME%", player.playerName);
-        result = Regex.Replace(
-            result,
-            "(^|[.!?] )(%HE%|%HIM%|%HIS%)",
-            match =>
+            Item item = pair.Value;
+            if (item == null) continue;
+            if (!TryGet(item, out var settings))
             {
-                string separator = match.Groups[1].Value;
-                string replacement = GetPronoun(
-                    player,
-                    match.Groups[2].Value);
-                return separator + replacement.ToUpperFirstLetter();
-            });
-        return result
-            .Replace("%HE%", player.pronouns.He())
-            .Replace("%HIM%", player.pronouns.Him())
-            .Replace("%HIS%", player.pronouns.His());
-    }
-
-    private static string GetPronoun(Player player, string variable) =>
-        variable switch
-        {
-            "%HE%" => player.pronouns.He(),
-            "%HIM%" => player.pronouns.Him(),
-            "%HIS%" => player.pronouns.His(),
-            _ => variable
-        };
-
-    internal static bool IsUnderTop(EquipmentSlotType slotType) =>
-        IsRegisteredSlot(slotType, UnderTopId);
-
-    internal static bool IsUnderWaist(EquipmentSlotType slotType) =>
-        IsRegisteredSlot(slotType, UnderWaistId);
-
-    private static bool ShouldShowUnderLayer(
-        Player player,
-        EquipmentSlotType outerSlot)
-    {
-        if (!player.equippedItems.TryGetValue(
-                outerSlot,
-                out Item outerItem) ||
-            !TryGet(outerItem, out RevealingSettings settings))
-            return false;
-
-        return outerSlot switch
-        {
-            EquipmentSlotType.Chest => !settings.FullyCoversChest,
-            EquipmentSlotType.Legs => !settings.FullyCoversWaist,
-            _ => false
-        };
-    }
-
-    private static string GetSlotDisplayName(EquipmentSlotType slotType) =>
-        CustomEquipmentSlotRegistry.TryGetSlot(
-            (int)slotType,
-            out CustomEquipmentSlotInfo slot)
-            ? slot.DisplayName
-            : slotType.ToString();
-
-    internal static bool NativeItemCovers(
-        EquipmentSlotType equippedSlot,
-        Item item,
-        EquipmentSlotType target)
-    {
-        if (equippedSlot == target)
-            return true;
-
-        if (target == EquipmentSlotType.Chest &&
-            IsRegisteredSlot(equippedSlot, UnderTopId))
-            return true;
-        if (target == EquipmentSlotType.Legs &&
-            IsRegisteredSlot(equippedSlot, UnderWaistId))
-            return true;
-
-        return item.TryGetItemComponent<ItemComponent_Accessory>(
-                   out ItemComponent_Accessory accessory) &&
-               accessory.coveredSlots != null &&
-               accessory.coveredSlots.Contains(target);
-    }
-
-    private static bool IsRegisteredSlot(
-        EquipmentSlotType actual,
-        string id) =>
-        CustomEquipmentSlotRegistry.TryGetSlot(
-            id,
-            out CustomEquipmentSlotInfo slot) &&
-        actual == slot.SlotType;
-
-    private static string NormalizeDescription(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-            return "";
-
-        StringBuilder result = new();
-        bool pendingSpace = false;
-        foreach (char character in value.Trim())
-        {
-            if (char.IsWhiteSpace(character))
-            {
-                pendingSpace = true;
+                covered |= NativeCoverage(pair.Key, item);
                 continue;
             }
 
-            if (pendingSpace && result.Length > 0)
-                result.Append(' ');
-            pendingSpace = false;
-            result.Append(character);
-        }
-        return result.ToString();
-    }
-
-    private static void LoadPack(string path)
-    {
-        JObject pack = JObject.Parse(File.ReadAllText(path));
-        string? packId = pack.GetValue(
-                "packId",
-                StringComparison.OrdinalIgnoreCase)?
-            .Value<string>();
-        if (string.IsNullOrWhiteSpace(packId) ||
-            pack.GetValue(
-                "items",
-                StringComparison.OrdinalIgnoreCase) is not JArray items)
-            return;
-
-        foreach (JToken token in items)
-        {
-            if (token is not JObject item)
+            Coverage actual = OverrideCoverage(settings);
+            covered |= actual;
+            if (actual != Coverage.None || settings.Description.Length == 0) continue;
+            if (IsUnderTop(pair.Key) && !ShowsLayer(player, EquipmentSlotType.Chest, Coverage.Chest))
                 continue;
-            string? itemId = item.GetValue(
-                    "id",
-                    StringComparison.OrdinalIgnoreCase)?
-                .Value<string>();
-            JToken? revealing = item.GetValue(
-                "revealing",
-                StringComparison.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(itemId) || revealing == null)
+            if (IsUnderWaist(pair.Key) && !ShowsLayer(player, EquipmentSlotType.Legs, Coverage.Waist))
                 continue;
 
-            try
-            {
-                BySpriteKey["custom:" + packId.Trim() + ":" + itemId] =
-                    RevealingSettings.FromJson(revealing);
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log.LogWarning(
-                    $"Ignoring invalid Revealing settings for " +
-                    $"'{packId}:{itemId}' in '{path}': {exception.Message}");
-            }
+            wearer ??= PromptText.Normalize(player.playerName);
+            if (wearer.Length == 0) wearer = "Player";
+            string description = PromptText.Expand(settings.Description, wearer,
+                player.pronouns.He(), player.pronouns.Him(), player.pronouns.His());
+            string slotName = CustomEquipmentSlotRegistry.TryGetSlot((int)pair.Key, out var slot)
+                ? slot.DisplayName : pair.Key.ToString();
+            PromptText.AddRow(ref details, wearer, slotName, item.name, description);
+            // Suppress generic wording for this item only in this prompt.
+            // Sprite/gameplay exposure continues to use the actual overrides.
+            covered |= NativeCoverage(pair.Key, item);
         }
+        return new DescriptionContext(player, covered, details);
     }
 }
 
-internal sealed class DescriptionBuildContext
+internal readonly struct DescriptionContext
 {
-    internal DescriptionBuildContext(string wearerName)
+    internal DescriptionContext(Player player, Coverage covered, StringBuilder? details)
     {
-        WearerName = wearerName;
+        Player = player;
+        Covered = covered;
+        Details = details;
     }
 
-    internal string WearerName { get; }
-    internal DescriptionBuildContext? Previous;
-    internal HashSet<EquipmentSlotType> SuppressedGenericAreas { get; } =
-        new();
-    internal List<RevealingDescription> Descriptions { get; } = new();
-}
-
-internal sealed class RevealingDescription
-{
-    internal RevealingDescription(
-        string slotName,
-        string itemName,
-        string description)
-    {
-        SlotName = slotName;
-        ItemName = itemName;
-        Description = description;
-    }
-
-    internal string SlotName { get; }
-    internal string ItemName { get; }
-    internal string Description { get; }
+    internal readonly Player? Player;
+    internal readonly Coverage Covered;
+    internal readonly StringBuilder? Details;
 }
 
 [HarmonyPatch(typeof(Player), "IsExposed")]
 internal static class PlayerExposurePatch
 {
-    private static bool Prefix(
-        Player __instance,
-        EquipmentSlotType equipmentSlotType,
-        ref bool __result)
+    private static bool Prefix(Player __instance, EquipmentSlotType equipmentSlotType,
+        ref bool __result, out bool __state)
     {
-        if (equipmentSlotType != EquipmentSlotType.Chest &&
-            equipmentSlotType != EquipmentSlotType.Legs)
+        __state = false;
+        if (equipmentSlotType != EquipmentSlotType.Chest && equipmentSlotType != EquipmentSlotType.Legs)
             return true;
 
-        DescriptionBuildContext? context =
-            PlayerVisibleDescriptionPatch.CurrentContext;
-        if (context != null &&
-            context.SuppressedGenericAreas.Contains(equipmentSlotType))
-        {
-            __result = false;
-            return false;
-        }
-        __result = RevealingRuntime.IsExposed(
-            __instance,
-            equipmentSlotType);
+        var area = equipmentSlotType == EquipmentSlotType.Chest ? Coverage.Chest : Coverage.Waist;
+        var context = PlayerVisibleDescriptionPatch.Current;
+        __result = ReferenceEquals(context.Player, __instance)
+            ? (context.Covered & area) == 0
+            : RevealingRuntime.IsExposed(__instance, area);
+        __state = __result && __instance.equippedItems != null && RevealingRuntime.HasUnderLayer(__instance, area);
         return false;
+    }
+
+    // Additional Equipment Slots treats any occupied under-slot as covered.
+    // Correct that one case after its postfix, without uninstalling another mod.
+    [HarmonyAfter(Plugin.AdditionalEquipmentSlotsGuid)]
+    private static void Postfix(bool __state, ref bool __result)
+    {
+        if (__state) __result = true;
     }
 }
 
-[HarmonyPatch(
-    typeof(Player),
-    nameof(Player.GetNPCVisibleObjectDescription))]
+[HarmonyPatch(typeof(Player), nameof(Player.GetNPCVisibleObjectDescription))]
 internal static class PlayerVisibleDescriptionPatch
 {
-    [ThreadStatic]
-    private static DescriptionBuildContext? currentContext;
+    [ThreadStatic] internal static DescriptionContext Current;
 
-    internal static DescriptionBuildContext? CurrentContext => currentContext;
-
-    private static void Prefix(
-        Player __instance,
-        out DescriptionBuildContext __state)
+    private static void Prefix(Player __instance, out DescriptionContext __state)
     {
-        __state = RevealingRuntime.CreateDescriptionContext(__instance);
-        __state.Previous = currentContext;
-        currentContext = __state;
+        __state = Current;
+        Current = RevealingRuntime.Describe(__instance);
     }
 
-    private static void Postfix(
-        ref string __result,
-        DescriptionBuildContext __state)
+    private static void Postfix(Player __instance, ref string __result, DescriptionContext __state)
     {
-        try
-        {
-            if (__state.Descriptions.Count == 0)
-                return;
-
-            string addition =
-                "Visible clothing details for " + __state.WearerName +
-                " (the player's character):\n" +
-                string.Join(
-                    "\n",
-                    __state.Descriptions.Select(value =>
-                        "- Wearer: " + __state.WearerName +
-                        " | Slot: " + value.SlotName +
-                        " | Item: " + value.ItemName +
-                        " | Visible detail: " +
-                        EnsureTerminalPunctuation(value.Description)));
-
-            int closingParenthesis = __result.LastIndexOf(')');
-            __result = closingParenthesis < 0
-                ? __result + "\n" + addition
-                : __result.Substring(0, closingParenthesis).TrimEnd() +
-                  "\n" + addition + "\n" +
-                  __result.Substring(closingParenthesis);
-        }
-        finally
-        {
-            currentContext = __state.Previous;
-        }
+        var context = Current;
+        Current = __state;
+        if (context.Details != null && ReferenceEquals(context.Player, __instance))
+            __result = PromptText.Insert(__result, __instance.playerName, context.Details);
     }
 
-    private static string EnsureTerminalPunctuation(string value)
-    {
-        if (value.Length == 0)
-            return value;
-        char final = value[value.Length - 1];
-        return final is '.' or '!' or '?' ? value : value + ".";
-    }
-
-    private static Exception? Finalizer(
-        Exception? __exception,
-        DescriptionBuildContext? __state)
-    {
-        if (__state != null && ReferenceEquals(currentContext, __state))
-            currentContext = __state.Previous;
-        return __exception;
-    }
+    private static void Finalizer(DescriptionContext __state) => Current = __state;
 }

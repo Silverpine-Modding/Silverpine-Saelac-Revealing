@@ -5,57 +5,64 @@ using SilverpineMods.CustomItemLoader;
 using System;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using UnityEngine;
 
 namespace SilverpineMods.Revealing;
 
-internal static class EditorIntegration
+internal sealed class EditorIntegration
 {
     private static readonly Type EditorType = typeof(CustomItemApi).Assembly.GetType(
         "SilverpineMods.CustomItemLoader.CustomItemEditorUI", throwOnError: true)!;
     private static readonly Type DefinitionType = typeof(CustomItemApi).Assembly.GetType(
         "SilverpineMods.CustomItemLoader.ItemDefinition", throwOnError: true)!;
 
-    // Bind exact methods in the new editor. DrawVisuals runs inside the
-    // Appearance tab's scroll/form area, even when its visual choices change.
-    internal static readonly MethodInfo AppearanceMethod = RequiredMethod(
-        "DrawVisuals", DefinitionType);
+    internal static readonly MethodInfo AppearanceMethod = RequiredMethod("DrawVisuals", typeof(void), DefinitionType);
     private static readonly MethodInfo Foldout = RequiredMethod(
-        "DrawFoldout", typeof(string), typeof(bool).MakeByRefType());
-    private static readonly MethodInfo BeginField = RequiredMethod("BeginField", typeof(string));
-    private static readonly MethodInfo EndField = RequiredMethod("EndField");
-    private static readonly MethodInfo DrawHelp = RequiredMethod("DrawHelp", typeof(string));
+        "DrawFoldout", typeof(bool), typeof(string), typeof(bool).MakeByRefType());
+    private static readonly MethodInfo BeginField = RequiredMethod("BeginField", typeof(void), typeof(string));
+    private static readonly Action EndField = (Action)(AccessTools.Method(EditorType, "EndField", Type.EmptyTypes)
+        ?? throw new MissingMethodException(EditorType.FullName, "EndField")).CreateDelegate(typeof(Action));
+    private static readonly MethodInfo DrawHelp = RequiredMethod("DrawHelp", typeof(void), typeof(string));
     private static readonly MethodInfo DrawTextArea = RequiredMethod(
-        "DrawWrappedTextInput", typeof(string), typeof(bool), typeof(float),
-        typeof(float?), typeof(float));
+        "DrawWrappedTextInput", typeof(string), typeof(string), typeof(bool), typeof(float), typeof(float?), typeof(float));
+    private static readonly GUILayoutOption[] ToggleSize = { GUILayout.MinHeight(44) };
+    private static readonly ConditionalWeakTable<object, EditorIntegration> Editors = new();
+    private static readonly ConditionalWeakTable<object, EditorItemState> Items = new();
 
-    private sealed class FoldoutState { public bool Expanded = true; }
-    private static readonly ConditionalWeakTable<object, FoldoutState> Foldouts = new();
+    private delegate bool FoldoutControl(string label, ref bool expanded);
+    private delegate string TextControl(string value, bool multiline, float minHeight, float? width, float reserved);
+    private readonly FoldoutControl foldout;
+    private readonly TextControl textArea;
+    private readonly Action<string> beginField;
+    private readonly Action<string> help;
+
+    private EditorIntegration(object editor)
+    {
+        // Bind once per editor instead of allocating argument arrays, boxing
+        // values and wrapping ExitGUIException on every IMGUI event.
+        foldout = (FoldoutControl)Foldout.CreateDelegate(typeof(FoldoutControl), editor);
+        textArea = (TextControl)DrawTextArea.CreateDelegate(typeof(TextControl), editor);
+        beginField = (Action<string>)BeginField.CreateDelegate(typeof(Action<string>), editor);
+        help = (Action<string>)DrawHelp.CreateDelegate(typeof(Action<string>), editor);
+    }
 
     internal static void ValidateContract() => EditorItemData.GetExtensionField(DefinitionType);
 
-    internal static void Draw(object editor, object definition)
-    {
-        FoldoutState foldout = Foldouts.GetValue(definition, _ => new FoldoutState());
-        object?[] arguments = { "Revealing", foldout.Expanded };
-        bool expanded = (bool)Invoke(Foldout, editor, arguments)!;
-        if (expanded != foldout.Expanded)
-        {
-            foldout.Expanded = expanded;
-            GUIUtility.ExitGUI();
-        }
-        if (!expanded)
-            return;
+    internal static void Draw(object editor, object definition) =>
+        Editors.GetValue(editor, instance => new EditorIntegration(instance)).DrawItem(definition);
 
-        RevealingSettings? settings;
-        try
+    private void DrawItem(object definition)
+    {
+        var state = Items.GetValue(definition, _ => new EditorItemState());
+        bool wasExpanded = state.Expanded;
+        bool expanded = foldout("Revealing", ref state.Expanded);
+        if (expanded != wasExpanded) GUIUtility.ExitGUI();
+        if (!expanded) return;
+
+        state.Refresh(definition);
+        if (state.Error != null)
         {
-            settings = EditorItemData.Read(definition);
-        }
-        catch (Exception exception)
-        {
-            Help(editor, "The saved Revealing settings could not be read: " + exception.Message);
+            help("The saved Revealing settings could not be read: " + state.Error);
             if (GUILayout.Button("Clear invalid Revealing settings"))
             {
                 EditorItemData.Write(definition, null);
@@ -64,25 +71,22 @@ internal static class EditorIntegration
             return;
         }
 
+        var settings = state.Settings;
         bool enabled = settings != null;
-        bool nextEnabled = GUILayout.Toggle(enabled, "Revealing", GUILayout.MinHeight(44));
+        bool nextEnabled = GUILayout.Toggle(enabled, "Revealing", ToggleSize);
         if (nextEnabled != enabled)
         {
             EditorItemData.Write(definition, nextEnabled ? new RevealingSettings() : null);
-            // The conditional controls change the IMGUI layout. Follow the
-            // loader's tab/selection convention and start a fresh GUI pass.
             GUIUtility.ExitGUI();
         }
         if (settings == null)
         {
-            Help(editor, "Uses this item's base-game chest and waist coverage.");
+            help("Uses this item's base-game chest and waist coverage.");
             return;
         }
 
-        bool chest = GUILayout.Toggle(settings.FullyCoversChest,
-            "Fully covers chest", GUILayout.MinHeight(44));
-        bool waist = GUILayout.Toggle(settings.FullyCoversWaist,
-            "Fully covers waist", GUILayout.MinHeight(44));
+        bool chest = GUILayout.Toggle(settings.FullyCoversChest, "Fully covers chest", ToggleSize);
+        bool waist = GUILayout.Toggle(settings.FullyCoversWaist, "Fully covers waist", ToggleSize);
         if (chest != settings.FullyCoversChest || waist != settings.FullyCoversWaist)
         {
             settings.FullyCoversChest = chest;
@@ -93,45 +97,34 @@ internal static class EditorIntegration
 
         if (!settings.FullyCoversChest && !settings.FullyCoversWaist)
         {
-            Invoke(BeginField, editor, "Revealing Description");
+            beginField("Revealing Description");
             string description;
-            try
-            {
-                description = (string)Invoke(DrawTextArea, editor,
-                    settings.Description, true, 100f, null, 0f)!;
-            }
-            finally { Invoke(EndField, editor); }
+            try { description = textArea(settings.Description, true, 100f, null, 0f); }
+            finally { EndField(); }
             if (description != settings.Description)
             {
                 settings.Description = description;
                 EditorItemData.Write(definition, settings);
             }
-            Help(editor, "Describe what is visible while this item is worn. " +
+            help("Describe what is visible while this item is worn. " +
                 "The LLM receives the player's name, equipment slot, item name, and this description.");
-            Help(editor, "Player variables: %NAME% = player name, %HE% = he/she, " +
+            help("Player variables: %NAME% = player name, %HE% = he/she, " +
                 "%HIM% = him/her, %HIS% = his/her. Example: A hole in the sock shows %HIS% heel.");
-            Help(editor, "A blank description uses the game's generic exposure wording " +
+            help("A blank description uses the game's generic exposure wording " +
                 "when no other equipped item covers that area.");
         }
         else
-            Help(editor, "Revealing Description is available when neither coverage box is selected.");
+            help("Revealing Description is available when neither coverage box is selected.");
     }
 
-    private static void Help(object editor, string text) => Invoke(DrawHelp, editor, text);
-
-    private static MethodInfo RequiredMethod(string name, params Type[] parameters) =>
-        AccessTools.Method(EditorType, name, parameters) ??
-        throw new MissingMethodException(EditorType.FullName, name);
-
-    private static object? Invoke(MethodInfo method, object editor, params object?[] arguments)
+    // Check return type and calling convention during patch installation so a
+    // loader update cannot break the Appearance tab on every draw.
+    private static MethodInfo RequiredMethod(string name, Type result, params Type[] parameters)
     {
-        try { return method.Invoke(method.IsStatic ? null : editor, arguments); }
-        catch (TargetInvocationException exception) when (exception.InnerException != null)
-        {
-            // Preserve Unity's ExitGUIException when a native field ends a pass.
-            ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
-            throw;
-        }
+        var method = AccessTools.Method(EditorType, name, parameters);
+        if (method == null || method.IsStatic || method.ReturnType != result)
+            throw new MissingMethodException(EditorType.FullName, name);
+        return method;
     }
 }
 

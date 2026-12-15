@@ -1,0 +1,7 @@
+{
+  "packId": "reveal.checks", "enabled": false,
+  "items": [
+    { "id": "shirt", "name": "Check Shirt", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "fullyCoversChest": true } }
+  ]
+}

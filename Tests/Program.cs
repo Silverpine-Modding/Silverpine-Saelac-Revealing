@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text;
 using Mono.Cecil;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -147,5 +148,81 @@ Check(Method("DrawFoldout", "System.String", "System.Boolean&") &&
     Method("DrawHelp", "System.String") && Method("DrawWrappedTextInput", "System.String",
         "System.Boolean", "System.Single", "System.Nullable`1<System.Single>", "System.Single"),
     "Native foldout, wrapped description and help bindings match the installed editor");
+
+object ordered = Item("""
+    {"revealing":{"description":"Old","future":{"keep":42},"fullyCoversWaist":false,"fullyCoversChest":false}}
+    """);
+string snapshot = JsonConvert.SerializeObject(ordered);
+var state = new EditorItemState();
+state.Refresh(ordered);
+var bindings = state.Settings!;
+var future = EditorItemData.Block(ordered)!["future"];
+bindings.Description = "New";
+EditorItemData.Write(ordered, bindings);
+state.Refresh(ordered);
+Check(ReferenceEquals(bindings, state.Settings) && ReferenceEquals(future, EditorItemData.Block(ordered)!["future"]),
+    "Redraw and typing reuse the binding and unrelated JSON objects");
+bindings.Description = "Old";
+EditorItemData.Write(ordered, bindings);
+Check(JsonConvert.SerializeObject(ordered) == snapshot, "Undoing a text edit restores exact JSON ordering");
+EditorItemData.Write(ordered, null);
+state.Refresh(ordered);
+Check(state.Settings == null && state.Error == null, "Clearing a block invalidates the editor cache");
+var invalid = Item("""{"revealing":{"description":["invalid"]}}""");
+state.Refresh(invalid);
+Check(state.Settings == null && state.Error != null, "Non-text descriptions produce an editor warning");
+EditorItemData.Write(invalid, null);
+state.Refresh(invalid);
+Check(state.Settings == null && state.Error == null, "Clearing malformed settings also clears the warning");
+Check(EditorItemData.Read(Item("""{"Revealing":{"Description":"alias"},"revealing":{"description":"canonical"}}"""))!
+    .Description == "canonical", "The canonical addon key wins over aliases");
+
+string Fixture(string file) => Path.Combine(AppContext.BaseDirectory, "Fixtures", file + ".json");
+var warnings = new List<string>();
+var catalog = new DefinitionCatalog(warnings.Add);
+catalog.Register(Fixture("disabled"), "reveal.checks", "shirt", "Check Shirt", "shirt");
+Check(catalog.Count == 0, "Disabled packs cannot contribute settings");
+catalog.Register(Fixture("active"), "reveal.checks", "shirt", "Check Shirt", "shirt");
+Check(catalog.Count == 1 && catalog.TryGet("shirt", out var shirt) && !shirt.FullyCoversChest &&
+    !catalog.TryGet("late", out _), "Only published items from the selected source are active");
+catalog.Register(Fixture("active"), "reveal.checks", "late", "Late Registration", "late");
+Check(catalog.TryGet("late", out var late) && late.FullyCoversWaist, "Deferred registration activates its settings");
+Check(catalog.TryGet("LATE", out var alternate) && ReferenceEquals(late, alternate),
+    "Legacy sprite key casing resolves to the same settings");
+catalog.Register(Fixture("edge-cases"), "edge", "invalid", "Bad", "bad");
+catalog.Register(Fixture("edge-cases"), "edge", "duplicate", "Plain", "plain");
+catalog.Register(Fixture("edge-cases"), "edge", "same", "Winner", "winner");
+catalog.Register(Fixture("edge-cases"), "edge", "date", "Date", "date");
+Check(warnings.Count == 1 && !catalog.TryGet("bad", out _) && !catalog.TryGet("plain", out _),
+    "A malformed entry warns once; a plain first definition is not overridden by a duplicate");
+Check(catalog.TryGet("winner", out var winner) && winner.Description == "First second",
+    "Trimmed display name disambiguates duplicate IDs and multiline text is normalized");
+Check(catalog.TryGet("date", out var date) && date.Description == "2026-01-02T10:00:00Z",
+    "ISO date strings remain authored text");
+catalog.Register(Fixture("missing"), "missing", "x", "X", "x");
+Check(warnings.Count == 2 && catalog.Count == 4, "An unreadable source is isolated from registered settings");
+
+const string plainDetail = "Shows their heel through a hole";
+Check(ReferenceEquals(plainDetail, PromptText.Normalize(plainDetail)) &&
+    ReferenceEquals(plainDetail, PromptText.Expand(plainDetail, "Alex", "he", "him", "his")),
+    "Clean text without variables needs no string copy");
+Check(PromptText.Normalize(" \n\t A\u00a0 \r\nB  C  ") == "A B C" && PromptText.Normalize("\n ") == "",
+    "Whitespace cannot split a prompt record or suppress generic fallback");
+Check(PromptText.Expand("%HE% walks! %HIS% hat fits %HIM%. %NAME%? %HE% nods.", "Mira", "she", "her", "her") ==
+    "She walks! Her hat fits her. Mira? She nods.", "All four tokens expand with sentence capitalization");
+Check(PromptText.Expand("50% %UNKNOWN% %NAME%%HIM% %", "A%HE%", "he", "him", "his") ==
+    "50% %UNKNOWN% A%HE%him %", "Adjacent tokens, literal percent signs and token-like names are safe");
+StringBuilder? rows = null;
+PromptText.AddRow(ref rows, "Mira", "Under\ntop", "Blue   lining", "Striped!");
+PromptText.AddRow(ref rows, "Mira", "Legs", "Pants", "Knee visible");
+const string expected = "Visible clothing details for Mira (the player's character):\n" +
+    "- Wearer: Mira | Slot: Under top | Item: Blue lining | Visible detail: Striped!\n" +
+    "- Wearer: Mira | Slot: Legs | Item: Pants | Visible detail: Knee visible.";
+Check(rows!.ToString() == expected, "Multiple items share a heading and each line identifies the wearer");
+Check(PromptText.Insert("Mira (wears a hat (blue). ) (other mod)", "Mira", rows) ==
+    "Mira (wears a hat (blue).\n" + expected + "\n) (other mod)", "Nested parentheses and other mods' suffixes survive");
+Check(PromptText.Insert(null, "Mira", rows) == expected &&
+    PromptText.Insert("Changed format", "Mira", rows) == "Changed format\n" + expected,
+    "Unexpected prompt formats retain the entire original description");
 
 Console.WriteLine($"All {passed} Revealing regression checks passed against Custom Item Loader {loader.GetName().Version}.");

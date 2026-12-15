@@ -12,45 +12,26 @@ internal sealed class RevealingSettings
     internal bool FullyCoversWaist;
     internal string Description = "";
 
-    internal RevealingSettings Clone() => new()
-    {
-        FullyCoversChest = FullyCoversChest,
-        FullyCoversWaist = FullyCoversWaist,
-        Description = Description
-    };
-
-    internal JObject ToJson() => new()
-    {
-        ["fullyCoversChest"] = FullyCoversChest,
-        ["fullyCoversWaist"] = FullyCoversWaist,
-        ["description"] = Description
-    };
-
     internal static RevealingSettings FromJson(JToken token)
     {
         if (token is not JObject value)
             throw new InvalidDataException("revealing must be a JSON object.");
 
+        var description = value.GetValue("description", StringComparison.OrdinalIgnoreCase);
+        if (description != null && description.Type != JTokenType.String && description.Type != JTokenType.Null)
+            throw new InvalidDataException("revealing.description must be text or null.");
+
         return new RevealingSettings
         {
-            FullyCoversChest = ReadBoolean(
-                value,
-                "fullyCoversChest"),
-            FullyCoversWaist = ReadBoolean(
-                value,
-                "fullyCoversWaist"),
-            Description = value.GetValue(
-                    "description",
-                    StringComparison.OrdinalIgnoreCase)?
-                .Value<string>() ?? ""
+            FullyCoversChest = ReadBoolean(value, "fullyCoversChest"),
+            FullyCoversWaist = ReadBoolean(value, "fullyCoversWaist"),
+            Description = description?.Value<string>() ?? ""
         };
     }
 
     private static bool ReadBoolean(JObject value, string propertyName)
     {
-        JToken? token = value.GetValue(
-            propertyName,
-            StringComparison.OrdinalIgnoreCase);
+        JToken? token = value.GetValue(propertyName, StringComparison.OrdinalIgnoreCase);
         if (token == null)
             return false;
         if (token.Type != JTokenType.Boolean)

@@ -1,0 +1,19 @@
+{
+  "packId": "reveal.checks",
+  "items": [
+    { "id": "shirt", "name": "Check Shirt", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "description": "%HE% wears a shirt.  A tear shows %HIS% back" } },
+    { "id": "pants", "name": "Check Pants", "clone": "Leather Chest Armor", "useCloneVisuals": true, "equipmentSlot": "Legs",
+      "revealing": { "description": "%NAME% has a visible knee" } },
+    { "id": "blank", "name": "Blank Shirt", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "description": "  \n  " } },
+    { "id": "coat", "name": "Check Coat", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "fullyCoversChest": true, "fullyCoversWaist": true, "description": "Hidden text" } },
+    { "id": "lining", "name": "Check Lining", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "description": "Striped lining" } },
+    { "id": "belt", "name": "Check Belt", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "revealing": { "description": "Blue ribbon" } },
+    { "id": "late", "name": "Late Registration", "clone": "Leather Chest Armor", "useCloneVisuals": true,
+      "equipmentSlot": "checks.late", "revealing": { "fullyCoversWaist": true } }
+  ]
+}

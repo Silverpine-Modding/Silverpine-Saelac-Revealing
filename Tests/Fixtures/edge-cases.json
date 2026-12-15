@@ -1,0 +1,11 @@
+{
+  "packId": "edge",
+  "items": [
+    { "id": "invalid", "name": "Bad", "revealing": { "description": {} } },
+    { "id": "duplicate", "name": "Plain" },
+    { "id": "duplicate", "name": "Plain", "revealing": { "description": "Ignored" } },
+    { "id": "same", "name": "Rejected", "revealing": { "description": "Wrong" } },
+    { "id": "same", "name": "  Winner ", "Revealing": { "Description": "First\n  second" } },
+    { "id": "date", "name": "Date", "revealing": { "description": "2026-01-02T10:00:00Z" } }
+  ]
+}
